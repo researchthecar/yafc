@@ -222,7 +222,8 @@ if [ "$1" = "$YAFC_SCRATCH/mnt" ]; then
     exit 1
   fi
   if [ "$mode" = rw ]; then
-    tar -cf "$backing" -C "$1" .
+    # Model the image contents without macOS tar adding AppleDouble metadata.
+    COPYFILE_DISABLE=1 tar -cf "$backing" -C "$1" .
     /bin/rm -rf "$1"
   else
     /bin/rm -rf "$FAKE/imgroot"
@@ -307,6 +308,8 @@ exec /bin/mv "$@"
 FAKE_RM = "#!/bin/sh\n" + HOOK + r'''
 for path do
   case "$path" in
+    */yafc-install/request.running)
+      [ -z "${FAKE_KEEP_REQUEST-}" ] || exit 1 ;;
     "$YAFC_IMGDIR"/overlay_00--yafc.img*)
       fake_op "delete $path"
       ! grep -qxF "${path##*/}" "$FAKE/stack" || exit 1
@@ -816,6 +819,16 @@ def main() -> int:
               and "overlay inventory verified:" in success_log
               and "commit: slot, preserved library, image and owner read-back verified" in success_log
               and "diagnostics after end" in g.log(), g)
+
+        # Final USB state cleanup failed after the changes were committed.
+        g.reset()
+        g.select("install")
+        r = g.dispatch(FAKE_KEEP_REQUEST="1")
+        check("3 receipt failure distinguishes a committed change from rollback",
+              r.returncode != 0 and g.live() == yafc_sha and g.preserved() == vendor_sha
+              and not g.journal() and (g.usb / "yafc-install/request.running").exists()
+              and "USB record incomplete" in g.popups() and "Changes may be active" in g.popups()
+              and "cannot consume this request durably" in g.request_receipt("FAILED"), g)
 
         # 4. probe failure: the exact previous state comes back
         for kind, reason in (("fail", "did not exit cleanly"), ("notrace", "loader trace"),
@@ -1660,12 +1673,12 @@ def main() -> int:
         shutil.copy2(g.usb / "yafc-payload/slotprobe", probe)
         lib = bin_dir / "libyafc.so"
         stick = g.root / "package-stick"
-        lib.write_bytes(b"\x7fELF\x00stale\x00/fs/tmpfs/yafc-view\x00")
+        lib.write_bytes(b"\x7fELF\x00stale\x00/fs/tmpfs/yafc-view\x00/fs/tmpfs/yafc-session\x00/fs/tmpfs/yafc-ready\x00")
         cmd = ["dash", str(project / "tools/make-usb.sh"), str(stick), "install"]
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         check("37 packaging rejects stale binary before touching the stick",
               r.returncode != 0 and "lacks the HMI mailbox" in r.stderr and not stick.exists())
-        rebuilt = b"\x7fELF\x00/fs/tmpfs/yafc-view\x00/fs/tmpfs/yafc-session\x00/fs/tmpfs/yafc-ready\x00"
+        rebuilt = b"\x7fELF\x00/fs/tmpfs/yafc-view\x00/fs/tmpfs/yafc-v2-session\x00/fs/tmpfs/yafc-ready\x00"
         lib.write_bytes(rebuilt)
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
         check("37 packaging accepts the mailbox-capable artifact and stages its operation",

@@ -29,6 +29,12 @@ fail=0
 ok() { pass=$((pass + 1)); echo "ok   $1"; }
 no() { fail=$((fail + 1)); echo "FAIL $1"; }
 
+# BSD and GNU sed disagree on -i and on backslash escapes.
+CR=$(printf '\r')
+edit_fixture() {
+    sed "$1" "$2" > "$2.tmp" && mv "$2.tmp" "$2" || exit 2
+}
+
 # make_stage DIR: four minimal CRLF files that contain every anchor once.
 make_stage() {
     d=$1
@@ -99,7 +105,7 @@ Item {
 EOF
     for f in "$d/fordhmi/qml/$T1" "$d/fordhmi/qml/$T2" \
              "$d/fordhmi/qml/$T3" "$d/fordhmi/qml/$T4"; do
-        sed -i 's/$/\r/' "$f"
+        edit_fixture "s/\$/$CR/" "$f"
     done
 }
 
@@ -173,8 +179,7 @@ rc=$(run "$S" "$FDIR")
 # edit must be inserted before that continuation, and a rerun must change
 # nothing.
 S=$WORK/c11/stage; make_stage "$S"
-CR=$(printf '\r')
-sed -i "s/FarewellViewMode${CR}\$/FarewellViewMode \&\& ${CR}/" "$S/fordhmi/qml/$T4"
+edit_fixture "s/FarewellViewMode${CR}\$/FarewellViewMode \&\& ${CR}/" "$S/fordhmi/qml/$T4"
 grep -Fq "FarewellViewMode && ${CR}" "$S/fordhmi/qml/$T4" \
     && ok "fixture extended like BetterAACP" || no "could not extend the fixture"
 rc=$(run "$S" "$FDIR")
@@ -190,7 +195,7 @@ rc=$(run "$S" "$FDIR")
 
 # --- case 3: a missing anchor refuses and leaves the file alone ------------
 S=$WORK/c3/stage; F=$WORK/c3/frag; make_stage "$S"; cp -R "$FDIR" "$F"
-sed -i 's/^# anchor: property int aPAPopupWidth: UiTheme.styleRoot.applicationWidth$/# anchor: property int aPAPopupWidth: 0/' "$F/popup-1-state.fragment"
+edit_fixture 's/^# anchor: property int aPAPopupWidth: UiTheme.styleRoot.applicationWidth$/# anchor: property int aPAPopupWidth: 0/' "$F/popup-1-state.fragment"
 before=$(cksum "$S/fordhmi/qml/$T2")
 rc=$(run "$S" "$F")
 [ "$rc" = 1 ] && grep -Fq 'popup-1-state: anchor occurs 0 times' "$WORK/out.txt" \
@@ -225,7 +230,7 @@ rc=$(run "$S" "$F")
 
 # --- case 10: an append header alone cannot stand in for the real body ------
 S=$WORK/c10/stage; F=$WORK/c10/frag; make_stage "$S"; cp -R "$FDIR" "$F"
-sed -i '/^# end-header\r*$/q' "$F/popup-1-state.fragment"
+edit_fixture "/^# end-header${CR}*\$/q" "$F/popup-1-state.fragment"
 rc=$(run "$S" "$F")
 [ "$rc" = 1 ] && grep -q 'empty append body' "$WORK/out.txt" \
     && ok "blank append refused" || no "blank append exit $rc: $(cat "$WORK/out.txt")"

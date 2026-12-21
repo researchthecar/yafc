@@ -147,7 +147,7 @@ diagnostics() ( # Isolate best-effort observations from transaction variables.
   if [ "$rc" = 0 ]; then
     printf '%s\n' "$table" | awk -v root="$MP" '
       $2 == "on" && ($3 == root || index($3, root "/") == 1) &&
-        $0 ~ /^[A-Za-z0-9_./()=, +:-]+$/ { print }
+        $0 ~ /^[A-Za-z0-9_.\/()=, +:-]+$/ { print }
     ' | while IFS= read -r row; do say "mount $when: $row" || :; done
   fi
   for path in "$SLOT" "$PRESERVED" "$LEGACY" "$LEGACY_INTENT" "$IMG" "$OWNER" "$JOURNAL"; do
@@ -288,7 +288,7 @@ screen_progress() {
   return 0
 }
 screen_error() {
-  [ -z "$SCREEN_PID" ] || screen_send "ERROR YAFC ${MODE} failed. See yafc-install/install.log on the USB stick." || :
+  [ -z "$SCREEN_PID" ] || screen_send "ERROR $1" || :
   screen_stop
 }
 screen_complete() {
@@ -332,11 +332,15 @@ popup_done() {
   esac
 }
 die() {
-  screen_error
+  failure_notice="YAFC ${MODE:-install} failed. See yafc-install/install.log on the USB stick."
+  if [ "$PHASE" = receipt ]; then
+    failure_notice="YAFC $MODE verified. USB record incomplete. Changes may be active. Check the log before retrying."
+  fi
+  screen_error "$failure_notice"
   diagnostics after || true
   say "FAIL: $1" || true
   receipt FAILED "$1" || true
-  popup "YAFC ${MODE:-install} failed. See yafc-install/install.log on the USB stick." || true
+  popup "$failure_notice" || true
   exit "${2:-4}"
 }
 ok() {
@@ -1207,7 +1211,7 @@ fi
 stack0=$(mp_lines) && validate_stack "$stack0" || {
   say "mount table at refusal (base device: ${BASEDEV:-not found}):"
   mount 2>/dev/null | awk -v root="$MP" '$2 == "on" && ($3 == root || index($3, root "/") == 1) &&
-    $0 ~ /^[A-Za-z0-9_./()=, +:-]+$/ { print }' |
+    $0 ~ /^[A-Za-z0-9_.\/()=, +:-]+$/ { print }' |
     while IFS= read -r row; do say "mount: $row" || true; done
   abort "unexpected mount stack: expected one hd partition and read-only boot images at $MP, with only the station logo image allowed below it; the /fs/mp mount table is in install.log" 3
 }
