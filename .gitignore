@@ -7,8 +7,6 @@ dist/
 
 # Build output directories, except the artefacts this repository ships.
 toolchain/bin/*
-!toolchain/bin/libyafc.so
-!toolchain/bin/SHA1SUMS.yafc
 toolchain/probe/bin/*
 !toolchain/probe/bin/slotprobe
 !toolchain/probe/bin/libslotgot.so

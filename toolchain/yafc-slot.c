@@ -27,15 +27,14 @@
  *
  * SESSION / ACKNOWLEDGE PROTOCOL
  *   The HMI popup and this library exchange a session identity over tmpfs
- *   files. The library writes /fs/tmpfs/yafc-session (PID.monotonic_sec.nsec)
+ *   files. The library writes /fs/tmpfs/yafc-v2-session (PID.monotonic_sec.nsec)
  *   at start. The popup prefixes every record to /fs/tmpfs/yafc-view with that
  *   session and an advancing sequence number. The library accepts the request
  *   only when the session matches; acknowledges by writing /fs/tmpfs/yafc-ready
- *   after a successful real post with verified geometry. A stale, partial, or
- *   mismatched request is ignored. A valid record keeps authority until a newer
- *   one replaces it, the session changes, DISABLE is set, or compose=0 releases.
- *   LEASE_MS only gates the ready file. A noncombined view or non-compose mode
- *   restores stock.
+ *   after a successful real post with verified geometry. A mismatched session
+ *   revokes authority. Only increasing sequences renew
+ *   the lease. On expiry the next post restores Ford geometry, even when
+ *   the popup failed to write a release. The preload build is config-only.
  *
  * GUARANTEES AND LIMITS
  *   1. A ready file means screen_post_window returned success and the requested
@@ -227,7 +226,7 @@ static volatile int g_is_cam, g_ident_busy;
 static int   g_ident_done, g_ident_tries;
 static void *g_cam_win;
 static int   g_inflight;           /* strike marker written, not yet cleared */
-static int   g_slot_dead;          /* marker unwritable: never apply the hero */
+static int   g_slot_dead;          /* Unwritable marker or exhausted recovery budget. */
 static char  g_boot_txt[16];       /* /fs/rwdata/.flags/boot_count, for the marker */
 static int   g_boot_len;
 #endif
@@ -419,7 +418,7 @@ static int g_live_view;
 #define DISABLE_POLL_MS 500
 static int g_disabled;
 static long long g_disable_check_ms;
-#define SESSION_PATH "/fs/tmpfs/yafc-session"
+#define SESSION_PATH "/fs/tmpfs/yafc-v2-session"
 #define READY_PATH   "/fs/tmpfs/yafc-ready"
 #define REQUEST_MAX 192
 #ifndef LEASE_MS
@@ -550,16 +549,15 @@ static void read_live_view(long long now)
 
 static void update_view(long long now, int reshow)
 {
-    int was_live = g_live_view;
-    /* A record holds until replaced. Dropping it on a missed renewal sent the
-     * camera back to the configured Hero rectangles while Ford's own zoom
-     * stalled the popup's heartbeat (Zoomed View showed Hero geometry under
-     * the Rear Only backdrop). The proven private build never expired. */
     if (runtime_disabled(now, 0)) g_live_view = 0;
     else if (!reshow) read_live_view(now);
-    if (was_live && !g_live_view) {
+    /* Check after reading, including all early returns for torn or missing
+     * records. Never substitute the configured crop for a lost publisher. */
+    if (now <= 0 || now < g_request_ms || now - g_request_ms >= LEASE_MS)
+        g_live_view = 0;
+    if (!g_live_view) {
         withdraw_ready();
-        select_config_view();
+        g_view_compose = 0;
     }
 }
 #else
@@ -684,7 +682,7 @@ static void resolve(void)
 /* ---------------------------------------------------- the bay child window */
 
 static void *g_bay_win;
-static int   g_bay_tried;      /* one attempt per (re)enable; reset on destroy */
+static int   g_bay_tried;      /* Pause failed setup until the recovery tick. */
 static int   g_bay_shown;      /* the child is currently VISIBLE */
 static int   g_group_made;     /* a window can parent only one group, ever */
 static char  g_group_name[24];
@@ -798,29 +796,17 @@ static int bay_wanted(void)
     return g_bay_src[2] > 0 && g_bay_src[3] > 0 && g_bay_dst[2] > 0 && g_bay_dst[3] > 0;
 }
 
-static void ensure_bay_window(void *cam_win)
+static void ensure_bay_window(void *cam_win, int show)
 {
     void *w = 0;
     int z = 1, vis = 1, fail;
 
-    if (!bay_wanted()) return;
+    if (!bay_wanted() || g_bay_tried) return;
     if (g_bay_win) {
-        /* Already created: show the SAME child again rather than making a second
-         * one that can never paint (see bay_hide). Geometry is re-applied in case
-         * the view change moved or resized it. */
-        if (g_bay_shown) return;
-        if (!set_win_iv) return;
-        if (set_win_iv(g_bay_win, SP_VISIBLE, &vis)) {
-            diag_log("bay show failed", 0, 0, 0);
-            return;
-        }
-        bay_apply_geometry();
-        if (!real_flush || !g_ctx || real_flush(g_ctx, 0)) g_bay_set_ok = 0;
-        g_bay_shown = 1;
-        diag_log("bay shown", g_bay_dst[2], g_bay_dst[3], 0);
-        return;
+        if (!show || g_bay_shown || !set_win_iv) return;
+        w = g_bay_win;
+        goto configure;
     }
-    if (g_bay_tried || !bay_wanted()) return;
     g_bay_tried = 1;
 
     if (!g_ctx || !set_win_iv || !real_create_type || !real_create_group ||
@@ -855,6 +841,11 @@ static void ensure_bay_window(void *cam_win)
         return;
     }
     g_bay_win = w;
+    /* Reserve the original child on the first post. Screen creates children
+     * hidden. Wait for a live selection before changing the video layout. */
+    g_bay_tried = 0;
+    if (!show) return;
+configure:
     fail = bay_apply_geometry();
     {
         /* M-12: the bay shares the camera's buffer. SOURCE transparency is an
@@ -867,15 +858,23 @@ static void ensure_bay_window(void *cam_win)
         if (set_win_iv(w, SP_SENSITIVITY, &sens))    fail |= 128;
     }
     if (set_win_iv(w, SP_ZORDER, &z))    fail |= 16;   /* relative to the parent */
-    if (set_win_iv(w, SP_VISIBLE, &vis)) fail |= 32;   /* still controlled by parent */
-    else g_bay_shown = 1;                              /* the one creation that paints */
     if (g_bay_id && set_win_cv) {
         /* "RVC_bay" + NUL = 8. Off by default: an unknown ID_STRING may confuse
          * a window manager that tracks camera windows by name. */
         if (set_win_cv(w, SP_ID_STRING, 8, "RVC_bay")) fail |= 256;
     }
+    /* Visibility comes last. Retry the complete setup on the same child. */
+    if (!fail) {
+        if (set_win_iv(w, SP_VISIBLE, &vis)) fail |= 32;
+        else g_bay_shown = 1;
+    }
     if (!real_flush || real_flush(g_ctx, 0)) fail |= 512;
     g_bay_set_ok = !fail;
+    if (fail) {
+        g_bay_tried = 1;
+        if (bay_hide("bay setup failed") && real_flush) real_flush(g_ctx, 0);
+    }
+    else diag_log("bay shown", g_bay_dst[2], g_bay_dst[3], 0);
     /* No post for the bay, deliberately: only the buffer owner may post
      * (screen_share_window_buffers doc); measured live as "bay post failed -1". */
     diag_log("bay child setfail/w/h", fail, g_bay_dst[2], g_bay_dst[3]);
@@ -1004,7 +1003,6 @@ static void restore_stock_geometry(void *win)
     g_orig_valid = 0;
     g_orig_tries = 0;
     g_geo_dirty = 1;   /* re-apply ours when a combined view returns */
-    if (!g_bay_shown) marker_clear();
 }
 
 static void leave_composition(void *win)
@@ -1015,6 +1013,8 @@ static void leave_composition(void *win)
         changed = 1;
     }
     if (changed && real_flush && g_ctx) real_flush(g_ctx, 0);
+    /* A failed hide can finish on a later post than the main restore. */
+    if (!g_geo_ours && !g_bay_shown) marker_clear();
 }
 
 /* ---------------------------------------------------------------- stats */
@@ -1053,7 +1053,11 @@ static int apply_dirty(void *win)
     apply_camera_geometry(win);
     if (g_bay_win && g_bay_shown && bay_wanted()) {
         int fail = bay_apply_geometry();
-        if (fail) diag_log("bay geometry setfail", fail, 0, 0);
+        if (fail) {
+            diag_log("bay geometry setfail", fail, 0, 0);
+            bay_hide("bay geometry failed");
+            g_bay_tried = 1;
+        }
     }
     return 1;
 }
@@ -1116,7 +1120,7 @@ static void pre_post(void *win, int reshow)
         if (!apply_dirty(win)) return;
         if (!bay_wanted()) bay_hide("bay hidden: bay_dst off");
         if (g_bay_win && bay_wanted() && !g_bay_shown)
-            ensure_bay_window(win);
+            ensure_bay_window(win, 1);
         else if (g_bay_win && real_flush && g_ctx)
             real_flush(g_ctx, 0);
     }
@@ -1124,6 +1128,10 @@ static void pre_post(void *win, int reshow)
 #endif
 
 /* ------------------------------------------------------- the post-time logic */
+
+#ifdef YAFC_SLOT
+static int bay_matches_request(void);
+#endif
 
 static void post_logic(void *win, void *buf)
 {
@@ -1156,6 +1164,8 @@ static void post_logic(void *win, void *buf)
 
 #ifdef YAFC_SLOT
     if (g_disabled || g_slot_dead) { leave_composition(win); return; }
+    if (!g_serial && g_mode == 2 && !g_bay_win)
+        ensure_bay_window(win, 0);
 #endif
     if (g_mode != 2 || !g_view_compose || !set_win_iv) {
         /* Not ours: hide the bay and hand the window back once. Never destroy
@@ -1180,10 +1190,28 @@ static void post_logic(void *win, void *buf)
      * start, and the bay's parent can come back without our bay, so
      * "apply once at start" left the composed view needing several view
      * changes before it settled, so it is now re-checked on a tick.
-     * Checked every 8th post: cheap, and heals within ~150 ms. A read
-     * that fails counts as ours, so this can never cause a set storm. */
+     * Check every eighth post. Read errors cannot verify a layout and do
+     * not trigger repeated writes to the main window. */
     if ((++g_geo_check_tick & 7) == 0) {
         int own = geometry_is_ours(win);
+#ifdef YAFC_SLOT
+        int bay_ok = bay_matches_request();
+        if (!bay_ok || !g_cam_set_ok || own != 1) {
+            g_ours_posts = 0;
+            withdraw_ready();
+            if (++g_bay_retries > 30) {
+                diag_log("layout verification failed, restoring stock", own, bay_ok, 0);
+                g_slot_dead = 1;
+                leave_composition(win);
+                return;
+            }
+            if (!bay_ok) {
+                bay_hide("bay verification failed");
+                g_bay_tried = 0;
+            }
+            if (!g_cam_set_ok) g_geo_dirty = 1;
+        } else g_bay_retries = 0;
+#endif
         if (own == 0) {
             g_geo_dirty = 1;
             /* Logged every time: this is a real event (it means the app
@@ -1193,24 +1221,25 @@ static void post_logic(void *win, void *buf)
             diag_log("geometry was reset; re-applying", g_geo_pushes, 0, 0);
         }
 #ifdef YAFC_SLOT
-        else if (own == 1 && g_inflight && g_ours_posts >= SLOT_VERIFY_POSTS) {
+        else if (own == 1 && g_cam_set_ok && bay_ok && g_inflight && g_ours_posts >= SLOT_VERIFY_POSTS) {
             diag_log("slot verified posts", g_ours_posts, 0, 0);
             marker_clear();
         }
-#endif
+#else
         /* A missing bay is retried on the same tick, a bounded number of
          * times: the first attempt can land before the window manager is
          * ready, and one failure used to disable the bay until a destroy. */
-        if (!g_bay_win && bay_wanted() && g_bay_retries < 30) {
+        if (g_bay_tried && bay_wanted() && g_bay_retries < 30) {
             g_bay_retries++;
             g_bay_tried = 0;
         }
+#endif
     }
     if (g_geo_dirty) {
         if (!apply_dirty(win)) return;
         if (g_bay_shown && real_flush && g_ctx) real_flush(g_ctx, 0);
     }
-    ensure_bay_window(win);
+    ensure_bay_window(win, 1);
     if (g_geo_ours && g_ours_posts < 1000000) g_ours_posts++;
 }
 
@@ -1246,7 +1275,13 @@ static int bay_matches_request(void)
     const int *values[] = { g_bay_src, g_bay_src + 2, wp, ws };
     static const int props[] = { SP_SOURCE_POSITION, SP_SOURCE_SIZE, SP_POSITION, SP_SIZE };
     if (!g_bay_win) return !wanted;
-    if (get_win_iv(g_bay_win, SP_VISIBLE, got) || got[0] != wanted) return 0;
+    if (get_win_iv(g_bay_win, SP_VISIBLE, got)) return 0;
+    if (got[0] != wanted) {
+        /* A compositor reset can expose a child we last hid. Make the
+         * recovery path explicitly hide it before releasing the window. */
+        if (got[0]) g_bay_shown = 1;
+        return 0;
+    }
     if (!wanted) return 1;
     if (!g_bay_set_ok || !g_bay_shown) return 0;
     bay_destination(wp, ws);

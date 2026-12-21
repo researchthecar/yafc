@@ -21,7 +21,7 @@ WORK=$(mktemp -d) || { echo "setup: mktemp failed"; exit 2; }
 trap 'rm -rf "$WORK"' EXIT INT TERM
 
 mkdir -p "$WORK/bin"
-printf '%s\n' /fs/tmpfs/yafc-view /fs/tmpfs/yafc-session /fs/tmpfs/yafc-ready > "$WORK/bin/libyafc.so"
+printf '%s\n' /fs/tmpfs/yafc-view /fs/tmpfs/yafc-v2-session /fs/tmpfs/yafc-ready > "$WORK/bin/libyafc.so"
 printf '#!/bin/sh\nexit 0\n' > "$WORK/bin/slotprobe"
 chmod 644 "$WORK/bin/slotprobe" || exit 2
 mkdir "$WORK/no-chmod" || exit 2
@@ -51,7 +51,7 @@ if build "$WORK/a" 022; then ok "release assembles with a non-executable probe a
   no "release assembles with a non-executable probe and no chmod"; sed 's/^/     /' "$WORK/build.log"; fi
 if build "$WORK/b" 077; then ok "release assembles with a stricter umask"; else
   no "release assembles with a stricter umask"; sed 's/^/     /' "$WORK/build.log"; fi
-for missing in session ready; do
+for missing in v2-session ready; do
   grep -Fvx "/fs/tmpfs/yafc-$missing" "$WORK/bin/libyafc.so" > "$WORK/stale.so" || exit 2
   if ! build "$WORK/stale-$missing" 022 "$WORK/stale.so" &&
      grep -Fq "lacks the HMI mailbox protocol (/fs/tmpfs/yafc-$missing)" "$WORK/build.log" &&

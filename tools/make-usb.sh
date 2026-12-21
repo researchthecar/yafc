@@ -16,7 +16,7 @@ case "$2" in install|remove|rehearse|remove-hmi|recover|disable) ;; *) echo "Inv
 REPO=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 [ -f "$REPO/toolchain/bin/libyafc.so" ] ||
   { echo "Missing toolchain/bin/libyafc.so; run 'sh toolchain/build-slot.sh' first." >&2; exit 1; }
-for endpoint in view session ready; do
+for endpoint in view v2-session ready; do
   path=/fs/tmpfs/yafc-$endpoint
   LC_ALL=C grep -aFq "$path" "$REPO/toolchain/bin/libyafc.so" ||
     { echo "Slot library lacks the HMI mailbox protocol ($path); rebuild with 'sh toolchain/build-slot.sh'." >&2; exit 1; }

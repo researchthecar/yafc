@@ -73,7 +73,7 @@ static int g_nocv;           /* 1: libscreen lacks screen_get_window_property_cv
 static void *g_self_post;    /* non-NULL: dlsym hands back this for screen_post_window */
 static int g_slow_dlsym_us, g_slow_cv_us;
 static int g_join_rc, g_group_rc, g_share_rc, g_set_rc, g_post_rc, g_create_rc;
-static int g_fail_cam_prop;
+static int g_fail_cam_prop, fail_bay_sizes;
 
 #define MAXCALL 4096
 static struct call { char fn[24]; void *win; int prop; int a, b; char str[32]; } calls[MAXCALL];
@@ -219,6 +219,10 @@ static int f_set_iv_(void *w, int p, const int *v)
     int pair = p == SP_POSITION || p == SP_SIZE ||
                p == SP_SOURCE_POSITION || p == SP_SOURCE_SIZE;
     int rc = g_set_rc || (w == CAM && p == g_fail_cam_prop);
+    if (w != CAM && p == SP_SOURCE_SIZE && fail_bay_sizes) {
+        --fail_bay_sizes;
+        rc = 1;
+    }
     if (!rc) wval_put(w, p, v[0], pair ? v[1] : 0);
     rec("set", w, p, v[0], pair ? v[1] : 0, 0);
     return rc;
@@ -374,6 +378,7 @@ static void reset_core(int keep_files)
     g_mode = 0; g_ready = 0; g_resolved = 0; g_diag_done = 0; g_first_post_logged = 0;
     g_tick = 0; g_reread = 60; g_stats = 0; g_view_compose = 1;
     g_geo_dirty = 1; g_geo_ours = 0; g_geo_pushes = 0;
+    g_bay_shown = g_bay_set_ok = g_cam_set_ok = fail_bay_sizes = 0;
     g_geo_check_tick = 0; g_bay_retries = 0; nwvals = 0;
     g_bay_win = 0; g_bay_tried = 0; g_group_made = 0; g_ctx = 0;
     g_join_rc = g_group_rc = g_share_rc = g_set_rc = g_post_rc = g_create_rc = 0;
@@ -400,7 +405,7 @@ static void reset_core(int keep_files)
     unlink("post.log");
     if (!keep_files) { unlink("DISABLE"); unlink("slot-inflight"); unlink("slot-strikes"); }
     unlink("yafc-view");
-    if (!keep_files) { unlink("yafc-session"); unlink("yafc-ready"); }
+    if (!keep_files) { unlink("yafc-v2-session"); unlink("yafc-ready"); }
 }
 #define reset_state() reset_core(0)
 
@@ -1204,8 +1209,8 @@ int main(void)
             write_file("yafc-view", stale);
         }
         posts(1);
-        check("P2 stale session ignored, config still composes",
-              !g_live_view && g_geo_ours && !exists("yafc-ready"));
+        check("P2 stale session restores stock",
+              !g_live_view && !g_geo_ours && !exists("yafc-ready"));
         /* Native's own session B still works. */
         request_payload("1;0,6,720,474,0,400,800,480,447,0,273,480,0,0,0,0\n");
         posts(1);
@@ -1260,8 +1265,8 @@ int main(void)
     ui_suppress = 1;
     start_camera();
     posts(1);
-    check("P4 configured first post composes before any mailbox",
-          !g_live_view && g_geo_ours && g_bay_shown && !exists("yafc-ready"));
+    check("P4 configured first post reserves hidden child and keeps stock",
+          !g_live_view && !g_geo_ours && g_bay_win && !g_bay_shown && !exists("yafc-ready"));
     write_file("DISABLE", "x");
     posts(1);
     check("P4 DISABLE without publisher or config polling restores stock",
@@ -1295,7 +1300,7 @@ int main(void)
         seqA = ui_seq + 1;
         request_payload("1;0,6,720,474,0,400,800,480,447,0,273,480,0,0,0,0\n");
         posts(1);
-        check("P5 valid request accepted after truncation", g_live_view);
+        check("P5 valid request accepted after truncation", g_live_view && g_serial == seqA);
         /* Different content with an old seq (seq=1 < g_serial): transient
          * rejection preserves the current state. */
         mb_write("1;0,0,438,480,0,71,800,527,448,0,272,480,0,0,0,0\n");
@@ -1331,18 +1336,14 @@ int main(void)
         /* Simulate restart: new session, HMI stops publishing old session. */
         g_session[0] = 0; g_session_len = 0;
         unlink("yafc-ready");
-        write_file("yafc-session", "9999.9999.9999;");  /* new native session */
+        write_file("yafc-v2-session", "9999.9999.9999;");  /* new native session */
         /* Old mailbox still has old session prefix → ignored. */
         posts(3);
-        check("P6 old session rejected after restart, config still composes", !g_live_view && g_geo_ours);
+        check("P6 old session rejected after restart, stock restored", !g_live_view && !g_geo_ours);
         /* New HMI would read the new session and publish with it. */
     }
 
-    /* ---- P7. A record holds until replaced ----
-     * The popup's heartbeat can stall (Ford's zoom starved it on the radio and
-     * the camera fell back to the configured Hero rectangles). A valid record
-     * therefore keeps its geometry past LEASE_MS; only the ready file lapses.
-     * A new sequence is accepted at any time. */
+    /* ---- P7. A stalled publisher loses authority at the lease boundary. ---- */
     {
         int i;
         const char *bad[] = { 0, "", "broken\n", "0;1;bad\n" };
@@ -1355,13 +1356,12 @@ int main(void)
         request_payload("1;0,6,720,474,0,400,800,480,447,0,273,480,0,0,0,0\n");
         posts(1);
         check("P7 request accepted within lease", g_live_view);
-        /* Past the lease: geometry and bay stay as requested, ready lapses. */
         g_now += LEASE_MS / 1000 - 1;
         posts(1);
-        check("P7 expired record keeps its geometry and hidden bay",
-              g_live_view && g_geo_ours && !g_bay_shown && !exists("yafc-ready") &&
-              rect_eq(g_cam_src, (int[]){0,6,720,474}) && rect_eq(g_cam_dst, (int[]){0,400,800,480}) &&
-              !g_bay_dst[2] && !g_bay_dst[3]);
+        check("P7 expired record restores stock and withdraws ready",
+              !g_live_view && !g_geo_ours && !g_bay_shown && !exists("yafc-ready"));
+        posts(5);
+        check("P7 unchanged sequence cannot reactivate composition", !g_geo_ours && !g_live_view);
         /* New sequence: accepted (resets the clock). */
         request_payload("1;0,0,438,480,0,71,800,527,448,0,272,480,0,0,0,0\n");
         posts(1);
@@ -1375,8 +1375,8 @@ int main(void)
             posts(1);
             check("P7 missing, empty, partial or older record keeps the current layout", g_live_view);
             posts(2);
-            check("P7 invalid mailbox neither changes geometry nor acknowledges",
-                  g_live_view && !exists("yafc-ready") && g_cam_dst[1] == 400 && !g_bay_shown);
+            check("P7 invalid mailbox cannot extend the lease",
+                  !g_live_view && !g_geo_ours && !exists("yafc-ready") && !g_bay_shown);
         }
     }
 
@@ -1389,8 +1389,8 @@ int main(void)
     posts(1);
     request_payload("1;0,6,720,474,0,400,800,481,447,0,273,480,0,0,0,0\n");
     posts(1);
-    posts(LEASE_MS / 1000);
-    check("P7 long after the lease the layout still holds", g_live_view && g_geo_ours && g_cam_dst[3] == 481);
+    posts(1);
+    check("P7 brief heartbeat gap holds current layout", g_live_view && g_geo_ours && g_cam_dst[3] == 481);
     g_fail_cam_prop = 0;
     wval_put(CAM, SP_SIZE, 711, 477); /* Ford reclaimed only SIZE. */
     write_file("DISABLE", "x");
@@ -1425,42 +1425,59 @@ int main(void)
         check("scale_quality=0 sends nothing to the window", f_get_win_iv_(CAM, 56, q) != 0);
     }
 
-    /* ---- P8. Bay-not-painted limit (documented in yafc-slot.c) ----
-     * Measured on the radio 2026-11-22: a child window created after the parent
-     * camera window has been posted reports every property set as successful and
-     * is still never painted. The library therefore creates the bay exactly once
-     * and never destroys it. bay_hide only toggles VISIBLE. Tests 4 and 5
-     * already verify the same bay survives hide/show cycles across view changes.
-     * This test confirms: a bay deliberately destroyed during the process is NOT
-     * recreated (g_bay_tried is set), because a late creation cannot paint. The
-     * self-heal tick retries a bounded number of times (30), and a compose-mode
-     * view change resets g_bay_tried, so the bay retries on the next view cycle.
-     * limit: retries cannot fix a late-created bay that the compositor refuses
-     * to paint; a reboot is required. */
-    {
-        reset_state(); reset_view_rects();
-        write_conf(CONF_COMPOSE);
-        start_camera();
-        posts(3);
-        void *bay8 = g_bay_win;
-        int creates_before = count("create_type", 0);
-        check("P8a bay exists and is shown on first compose", bay8 != 0 && g_bay_shown);
-        /* Simulate window manager destroying the child. Exhaust the self-heal
-         * retry budget so the library does not recreate it: g_bay_tried blocks
-         * ensure_bay_window and g_bay_retries >= 30 blocks the self-heal reset. */
-        g_bay_win = 0; g_bay_shown = 0; g_bay_tried = 1; g_bay_retries = 30;
-        posts(200);
-        check("P8b destroyed bay stays gone (late creation cannot paint)",
-              g_bay_win == 0 && count("create_type", 0) == creates_before);
-        /* Self-heal retry budget exhausted: no more retries. A fresh compose
-         * cycle (view change) would reset g_bay_retries, but without one the
-         * bay stays gone — matching the radio's documented limit. */
-        g_bay_tried = 0; g_bay_retries = 0;
-        posts(40);
-        check("P8c bay recreated on next compose cycle after budget reset",
-              g_bay_win != 0 && g_bay_shown);
-        check("P8d retry logged (bay child setfail on creation)", log_has("bay child setfail"));
-    }
+    /* Release can fail while the last combined request is still readable. */
+    reset_state(); reset_view_rects();
+    write_conf(CONF_COMPOSE);
+    start_camera();
+    posts(3);
+    ui_suppress = 1;
+    posts(LEASE_MS / 1000);
+    check("P7 vanished popup restores both windows even with config re-reads",
+          !g_geo_ours && !g_bay_shown && !g_live_view && !exists("yafc-ready"));
+    posts(10);
+    check("P7 old combined request stays inactive", !g_geo_ours && !g_bay_shown);
+    ui_suppress = 0;
+    posts(3);
+    check("P7 popup restart reuses child", g_geo_ours && g_bay_shown &&
+          exists("yafc-ready") && count("create_type", 0) == 1);
+
+    /* ---- P8. A lost or partially configured child must not verify. ---- */
+    reset_state(); reset_view_rects();
+    write_conf(CONF_COMPOSE);
+    start_camera();
+    posts(3);
+    check("P8 bay exists and is shown on first compose", g_bay_win && g_bay_shown);
+    g_bay_win = 0; g_bay_shown = 0; g_bay_tried = 1; g_bay_retries = 30;
+    posts(200);
+    check("P8 exhausted budget latches stock without creating another child",
+          !g_bay_win && count("create_type", 0) == 1 && g_slot_dead && !g_geo_ours && !exists("yafc-ready"));
+
+    reset_state(); reset_view_rects();
+    write_conf(CONF_COMPOSE);
+    fail_bay_sizes = 1;
+    start_camera();
+    posts(3);
+    check("P8 failed child setup remains hidden and unverified",
+          !fail_bay_sizes && !g_bay_shown && !g_bay_set_ok && exists("slot-inflight") && !exists("yafc-ready"));
+    posts(120);
+    check("P8 single failed set recovers using original child",
+          count("create_type", 0) == 1 && bay_matches_request() && exists("yafc-ready") &&
+          !exists("slot-inflight") && log_has("slot verified posts"));
+    wval_put(g_bay_win, SP_SIZE, 1, 1);
+    posts(10);
+    check("P8 later child size drift heals", bay_matches_request() && count("create_type", 0) == 1);
+
+    reset_state(); reset_view_rects();
+    write_conf(CONF_COMPOSE);
+    fail_bay_sizes = 500;
+    start_camera();
+    posts(123);
+    check("P8 persistent failure cannot clear marker as verified",
+          !log_has("slot verified posts") && exists("slot-inflight") && !exists("yafc-ready"));
+    posts(200);
+    check("P8 bounded setup retries restore stock",
+          g_slot_dead && !g_geo_ours && !g_bay_shown && !exists("yafc-ready") &&
+          !log_has("slot verified posts") && fail_bay_sizes >= 469);
 
     /* the recorded hash matches the real binary when it is available */
     {
@@ -1483,7 +1500,7 @@ int main(void)
     unlink("post.log");
     unlink("boot_count");
     unlink("DISABLE"); unlink("slot-inflight"); unlink("slot-strikes");
-    unlink("yafc-view"); unlink("yafc-session"); unlink("yafc-ready");
+    unlink("yafc-view"); unlink("yafc-v2-session"); unlink("yafc-ready");
     if (chdir(cwd) != 0) failures++;
     rmdir(dir);
 
