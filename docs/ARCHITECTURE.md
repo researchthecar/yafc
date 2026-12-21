@@ -97,7 +97,10 @@ destination property** - the "destination rectangle" a property dump prints is d
 
 ### The live view mailbox
 
-**verified on one radio:** the view selector writes one line to `/fs/tmpfs/yafc-view` on every pick and renews it every 100 ms while shown: `<session><seq>;<compose>;<cam_src>,<cam_dst>,<bay_src>,<bay_dst>\n`, with `compose` set to `0` or `1` and each rectangle as `x,y,w,h`. The library reads it before the real post, so a view pick does not wait for the configuration poll. A valid record replaces all four rectangles and the compose flag. A missing, short, trailing or out-of-range record is ignored; the last good geometry stays in force. The file is in RAM and disappears on a soft reset. A published layout now holds until a newer record replaces it, the session changes, `DISABLE` is set, or the popup writes a `compose=0` record, which restores the factory geometry; the earlier `;off` sentinel did not parse and was removed. The 500 ms drop after the last renewal is gone: it made Zoomed View fall back to the `camera.conf` Hero rectangles when Ford's zoom changed the reported stream and the popup stopped renewing. **verified on one radio** after the fix: Zoomed View stayed correct.
+The slot build uses one line in RAM at `/fs/tmpfs/yafc-view`. The format is
+`<session><seq>;<compose>;<cam_src>,<cam_dst>,<bay_src>,<bay_dst>\n`. Each rectangle
+contains four comma-separated integers in x, y, width, height order. The session
+includes its trailing separator. Only an increasing sequence can renew a lease.
 
 **host-verified:** the parser accepts the valid record, rejects truncated, garbage, negative,
 oversized and zero-width records, and falls back without moving a window off a sane range.
@@ -126,32 +129,40 @@ are not ours. Nothing in the library writes into a buffer any more, and CAMERA-P
 
 ### The session/ready handshake
 
-The library and the HMI popup coordinate over tmpfs files:
+**Experimental fork, tested with simulations only.** The following rules apply to the
+slot build. The separate preload test build still uses the configuration file.
 
-1. The library writes `/fs/tmpfs/yafc-session` (`PID.monotonic_sec.monotonic_nsec;`) at start.
-2. The popup reads the session on entry and prefixes every mailbox record to
-   `/fs/tmpfs/yafc-view` with it: `<session><seq>;<compose>;<16 rects>`.
-3. The library accepts a request only when the session matches and echoes it to
-   `/fs/tmpfs/yafc-ready` after a successful Screen post with verified geometry.
-4. The popup takes its layout from `camera.conf` without waiting for a session and
-   renews the record every 100 ms while shown; it keeps renewing Zoomed View while Ford's report
-   differs and retries the write with a catch-up of the sequence number. The ready file is a
-   refinement, not a gate: it confirms the accepted record. A session change or `DISABLE` returns
-   the popup to stock, and a hidden popup writes a `compose=0` record and latches its poll until an
-   explicit show or a tap. A published layout holds until a newer record replaces it, the session
-   changes, `DISABLE` is set, or the popup writes `compose=0`; `LEASE_MS` only gates the ready
-   file.
+1. The camera process publishes `PID.monotonic_sec.monotonic_nsec;` in
+   `/fs/tmpfs/yafc-v2-session`. The versioned filename separates these changes from
+   the older library. Without an active command the primary window keeps Ford geometry.
+   The library can prepare a hidden child early because late-created windows have
+   previously failed to paint.
+2. The popup checks the stream and direction reported by Ford. A requested stream
+   has up to two seconds to appear. The popup sends one view request at a time.
+   The camera process echoes the exact record to `/fs/tmpfs/yafc-ready` after a
+   successful post and matching primary and requested child properties.
+3. The popup checks both the current command and reply before enabling custom controls
+   and hiding Ford controls. It polls every 100 ms. Five missed checks or 500 ms
+   without a fresh exchange return control to Ford until the popup reopens or the
+   session changes. Zoom accepts rear normal and rear zoom reports only.
+4. Closing the popup sends `compose=0` with up to three retries while the popup
+   remains loaded. The native process independently expires a request after 500 ms
+   using its monotonic clock. Restoration requires another camera post. A torn or
+   missing record cannot extend the lease.
+5. The native process checks both windows every eighth post. A failed child setup
+   is retried on the original child. After 30 unsuccessful recovery attempts it
+   stops composing for that process and attempts to restore the factory layout.
+   A clean return to stock can clear the startup marker without logging success.
 
-**Limits:** A ready file proves `screen_post_window` returned success and the compositor
-accepted the geometry properties. It does **not** prove the display painted the result, or that
-a late-created bay ever appeared. QML timers stall with the render thread; a stalled HMI poll
-is not detected by the native. The ready-file expiry is local-only: there is no atomic
-cross-process liveness proof. `DISABLE` prevents new requests but does not kill a published
-layout until the popup writes `compose=0` or the session changes.
-
-**verified on one radio:** after the fix the owner saw Zoomed View correct, so the hold-until-replaced
-behaviour held on the radio. **UNPROVEN:** the ready-file `LEASE_MS` expiry itself, which was not
-observed, and the full handshake on any other firmware.
+**Limits and bench checks.** A reply confirms property values. It cannot confirm
+visible pixels, fresh video, calibration, guidance lines or sensor alignment.
+The popup and camera cannot switch atomically. A stalled renderer can leave an
+overlay visible even after the camera restores stock geometry. A stalled camera
+cannot process a release. The popup may also remain stock if visibility events
+do not fire. Test cold starts, delayed startup, repeated reverse entry and exit,
+all front and rear transitions, zoom stalls, loss of either process and recovery
+on a bench with the target firmware before considering any release. Verify actual
+images and latency independently of the logs.
 
 ## The configuration
 
@@ -188,8 +199,8 @@ public fragments and library have never been applied to a radio.
 A library that never loads cannot count anything, so the counter lives in the start-up path and
 does not depend on any Screen call:
 
-- Each run writes `/fs/rwdata/yafc/slot-inflight` before it acts and deletes it once it has
-  proved itself with 60 good posts (`SLOT_VERIFY_POSTS`).
+- Composition writes `/fs/rwdata/yafc/slot-inflight` before changing geometry. Verification requires
+  at least 60 posts and a successful check of both the primary and requested child layout.
 - The next start that finds `slot-inflight` still there counts a strike
   (`/fs/rwdata/yafc/slot-strikes`).
 - Three strikes in a row write `/fs/rwdata/yafc/DISABLE`; the library then stands down and the

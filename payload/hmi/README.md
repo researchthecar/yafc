@@ -48,7 +48,7 @@ The file name must be `<id>.fragment`, and `append-after` needs a nonblank body.
 | `chrome-hide-4-transient` | `+10inchP/Root.qml` | stop transients from restoring a bar |
 | `chrome-hide-5-tiles` | `+10inchP/Root.qml` | hide message tiles |
 
-The popup uses `file:///fs/rwdata/yafc/camera.conf`, `file:///fs/rwdata/yafc/DISABLE`, the session file `file:///fs/tmpfs/yafc-session`, and the RAM mailbox `file:///fs/tmpfs/yafc-view`. While shown it renews the mailbox record every 100 ms, and it keeps renewing Zoomed View while Ford's report differs. The native holds a published layout until a newer record replaces it, the session changes, `DISABLE` is set, or the popup writes a `compose=0` record; on hide it writes that record. Restart after changing the kill switch so the native library and the HMI both start in stock mode.
+The popup reads `camera.conf` and checks `DISABLE`. Its [session protocol](../../docs/ARCHITECTURE.md#the-sessionready-handshake) requires a current reply before custom controls appear. The native process expires stale crops on the next post after the lease ends.
 
 ## Hero view icon
 

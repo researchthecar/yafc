@@ -1,13 +1,17 @@
 # YAFC — Yet Another Fullscreen Camera
 
-A fullscreen camera presentation for Ford SYNC 3 (QNX, ARMv7) that runs **inside the factory
-camera process** instead of replacing it. On the developer's 2020 Explorer ST, fullscreen rear
-video appeared early, before SYNC finished starting. The 360 view, parking sensors and
-view-selection buttons appeared later as the interface loaded. On that vehicle the packaged
-installer has been run on one radio (install, uninstall and reinstall). Later tester reports
-include a beta.9 install after a third-party app store was removed, and a successful install on
-SYNC build 26057. The beta.11 test install and FMods Installer screen were reported working on
-one radio. These reports do not establish broad compatibility or separately verify beta.11 uninstall.
+> **Experimental source branch for bench testing only. Do not install in a vehicle.**
+> This branch changes how the popup and camera agree on a view. It has no matching
+> vehicle binary or release ZIP. Upstream release downloads contain the older behavior.
+> Keep the factory camera for road use.
+
+YAFC is an unofficial fullscreen camera interface for portrait Ford SYNC 3.
+This fork requires a current Ford stream report and a matching reply from the camera
+process before taking over the popup. It also limits how long an abandoned crop can
+persist while the camera process continues posting frames.
+
+[Read the protocol, limitations and bench checklist](docs/ARCHITECTURE.md#the-sessionready-handshake).
+Earlier vehicle reports in the documentation refer to upstream versions.
 
 > **WARNING: install and use at your own risk.** YAFC is an unofficial hobby project provided
 > **AS IS, without warranty of any kind, express or implied. No support is provided.**
@@ -20,16 +24,20 @@ one radio. These reports do not establish broad compatibility or separately veri
 **The rear camera is safety-critical.** A failure can obscure or interrupt it. Read
 [SAFETY.md](docs/SAFETY.md) and [RECOVERY.md](docs/RECOVERY.md) before a first trial.
 
-**Just want to install it?** The install and uninstall downloads and instructions are in
-[EASY-INSTALL.md](docs/EASY-INSTALL.md). The rest of this page is the detail.
+## Check the changes locally
 
-**YAFC 0.1.0-beta.11 — Final Beta** is suitable for broader testing, not a stable release or a
-compatibility guarantee. Major issues may be fixed, but no updates are promised. A working
-beta.9 install does not need reinstalling.
+These tests use simulated windows and synthetic interface files. The packaging test uses
+placeholder files. No USB drive or vehicle is required.
 
-**Before installing:** Other fullscreen camera mods and third-party app stores have caused
-install conflicts. Remove them using their documented uninstallers, then restart SYNC. Stop
-if you cannot verify clean removal; do not force removal or manually delete their files.
+```sh
+sh toolchain/test/run-host-test.sh
+python3 -I tools/test-hmi.py
+sh tools/test-apply-hmi-fragments.sh
+sh tools/test-make-release.sh
+```
+
+The longer `python3 -I tools/test-install.py` rehearsal uses a simulated filesystem
+and mock utilities. See each test file for dependencies.
 
 ## What it does, in one paragraph
 
@@ -43,21 +51,11 @@ library is preserved beside YAFC's under a second name, and the installer makes 
 unit: nothing Ford ships is redistributed here. See
 [ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
-## Install from source
+## Build status
 
-1. `sh toolchain/build-slot.sh` and `sh toolchain/probe/build-probe.sh` — build the library and
-   the loader probe (needs clang, lld, LLVM tools, Python 3, ARM cross GCC and binutils).
-2. `sh tools/make-usb.sh <mount-point> install` — assemble an install stick, or use `remove`
-   for an uninstall stick. See [RELEASE.md](docs/RELEASE.md) for ZIP assembly.
-3. Insert the drive. FMods Installer starts the selected operation. Keep the drive connected
-   until a terminal message or remove-USB prompt.
-4. On success, remove the drive when prompted. The optional FMods screen can restart SYNC after
-   removal; otherwise restart manually. Check the matching receipt and camera while parked.
-   Each later insertion starts the same operation again. A failed or interrupted request blocks
-   further runs on that stick; preserve the logs and follow [RECOVERY.md](docs/RECOVERY.md).
-
-Full details, including the exact write order and what each receipt means:
-[INSTALL.md](docs/INSTALL.md).
+The tracked upstream camera binary and its checksum were removed from this branch.
+The packaging check now looks for the versioned session path. This check catches
+accidental reuse of an older library. It cannot certify a build or verify its behavior.
 
 ## Troubleshooting and bug reports
 

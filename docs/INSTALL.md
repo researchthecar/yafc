@@ -115,19 +115,9 @@ interruption retains it and blocks further runs on that stick.
 
 ### The session/ready handshake
 
-The camera library writes `/fs/tmpfs/yafc-session` (`PID.monotonic_sec.monotonic_nsec;`) at
-start. The HMI popup reads that session on entry and prefixes every mailbox record to
-`/fs/tmpfs/yafc-view` with it: `<session><seq>;<compose>;<16 rects>`. The library echoes the
-accepted record in `/fs/tmpfs/yafc-ready` after a successful Screen post with verified
-geometry. The popup takes its layout from `camera.conf` without waiting for a session and
-renews the record every 100 ms while shown; a ready file confirms an accepted record but is
-not a gate. On hide it writes a `compose=0` record and halts its poll until shown again.
-
-A ready file proves that `screen_post_window` returned success and the compositor accepted the
-geometry properties. It does **not** prove that the display painted the result, that a late-created
-bay ever appeared, or that the HMI render thread is not stalled. A QML timer stall is not
-detected by the native. The library's lease expires locally after `LEASE_MS` with no atomic
-cross-process liveness proof. `DISABLE` prevents new requests but does not kill an active lease.
+The [experimental protocol](ARCHITECTURE.md#the-sessionready-handshake) requires a
+matching library and popup. This branch has no vehicle release. The following
+installer notes describe the inherited upstream workflow.
 
 ## What the installer does, in order
 
