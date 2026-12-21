@@ -1481,7 +1481,9 @@ def main() -> int:
         # 41. KILL (a crash) at each phase after the journal: recover restores the exact state
         kills = (
             ("mount -uw", True),
-            (f"copy {g.usb}/yafc-payload/libyafc.so", True),
+            # The dispatcher uses the physical USB path. On macOS /var
+            # aliases /private/var, so match the physical source here too.
+            (f"copy {g.usb.resolve()}/yafc-payload/libyafc.so", True),
             ("probe DL_DEBUG", True),
             ("publish ", True),
             ("mount -b -r -t qnx6 -o before", True),
