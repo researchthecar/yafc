@@ -358,6 +358,128 @@ for (const outcome of ['recover', 'persistent', 'restart', 'newer']) {
     reply(t, 'rear360');
 }
 
+// A previous tap must not mask later stream changes made by Ford.
+for (const [initial, pick, second, next, other, final] of [
+    [1, 'rear', 2, 'rear', 1, 'rear360'],
+    [4, 'front', 5, 'front', 4, 'front360'],
+]) {
+    const t = openCamera(initial);
+    const i = t.instance;
+    reply(t, final);
+    i.yafcSelectView(pick);
+    report(i, second);
+    reply(t, next);
+    assert.equal(i.yafcCover, true);
+    i.yafcCover = false; // prior dwell has ended
+    report(i, other);
+    reply(t, final);
+    assert.equal(i.yafcCover, false, 'unexpected cover on a Ford-initiated change');
+    assert.equal(t.events.filter(e => e[0] === 'start' && e[1] === 'Cover').length, 1);
+}
+
+// The default is an opening preference. Ford can supersede it before its timer fires.
+for (const settled of [true, false]) {
+    const t = openCamera();
+    const i = t.instance;
+    if (settled) reply(t, 'rear360');
+    report(i, 2);
+    reply(t, 'rear');
+    i.yafcApplyDefault(); // even a queued callback must not issue a command
+    assert.equal(i.yafcViewKey, 'rear');
+    assert.equal(i.yafcActive, true);
+    assert.ok(!t.events.some(e => e[0] === 'Ford'));
+}
+
+// Confirming the current view closes the panel and cancels the initial default.
+// Changing only the crop on the same stream needs no blackout.
+for (const [id, key, crop] of [[1, 'rear360', 'full360'], [4, 'front360', 'front360only']]) {
+    const t = openCamera(id);
+    const i = t.instance;
+    reply(t, key);
+    i.yafcPanelOpen = true;
+    i.yafcSelectView(key);
+    assert.equal(i.yafcPanelOpen, false);
+    i.yafcSelectView(crop);
+    reply(t, crop);
+    assert.equal(i.yafcCover, false);
+    assert.ok(!t.events.some(e => e[0] === 'Ford'));
+}
+
+// Timers and taps can run before the next heartbeat after a rendering stall.
+for (const action of ['tap', 'default', 'zoom']) {
+    const t = openCamera(1, { [confPath]: config + 'rear_view=rear\n' });
+    const i = t.instance;
+    reply(t, 'rear360');
+    i.yafcStarted -= 600;
+    if (action === 'tap') i.yafcSelectView('rear');
+    if (action === 'default') i.yafcApplyDefault();
+    if (action === 'zoom') {
+        i.AL2HMIBridge.rvcSource.rvcZoomLevel = 2;
+        i.yafcSyncZoom();
+    }
+    assert.ok(!t.events.some(e => e[0] === 'Ford' || e[0] === 'zoom'));
+    stock(i);
+}
+
+// Another publisher took over. Retire the old popup without overwriting the new record.
+for (const action of ['poll', 'tap', 'stream']) {
+    const t = openCamera();
+    const i = t.instance;
+    reply(t, 'rear360');
+    const newer = t.files[viewPath].replace(';2;1;', ';99;1;');
+    t.files[viewPath] = newer;
+    if (action === 'poll') i.yafcPoll();
+    if (action === 'tap') i.yafcSelectView('rear');
+    if (action === 'stream') report(i, 2);
+    stock(i);
+    poll(i, 6);
+    assert.equal(t.files[viewPath], newer);
+    assert.ok(!t.events.some(e => e[0] === 'Ford'));
+}
+
+// Optional exhaustive combinations for the synthetic popup. Run with
+// YAFC_HMI_SWEEP=1 python3 -I tools/test-hmi.py outside the timed installer test.
+if (process.env.YAFC_HMI_SWEEP === '1') {
+    const starts = [[1, 'rear360'], [2, 'rear'], [3, 'wide'],
+                    [4, 'front360'], [5, 'front'], [6, 'frontwide']];
+    const delays = [0, 99, 100, 299, 300, 499, 500, 501, 1100, 2100];
+    const faults = ['none', 'write', 'missing', 'disable', 'restart', 'foreign'];
+    let cases = 0;
+    for (const [initial, key] of starts) {
+        for (let id = 0; id <= 8; id++) {
+            for (const delay of delays) {
+                for (const fault of faults) {
+                    const t = openCamera(initial);
+                    const { instance: i, files: f } = t;
+                    let now = i.yafcStarted;
+                    i.Date = { now: () => now };
+                    reply(t, key);
+                    now += delay;
+                    if (fault === 'write') t.fail(403);
+                    if (fault === 'missing') delete f[sessionPath];
+                    if (fault === 'disable') f[disablePath] = 'x';
+                    if (fault === 'restart') f[sessionPath] = '111.222.999;';
+                    if (fault === 'foreign') f[viewPath] = session + '99;1;different';
+                    const last = f[viewPath];
+                    const before = t.events.length;
+                    report(i, id);
+                    if (fault === 'foreign') assert.equal(f[viewPath], last);
+                    if (['missing', 'disable', 'restart', 'foreign'].includes(fault)) stock(i);
+                    if (i.yafcActive) assert.ok(i.yafcMatches(i.yafcViewKey));
+                    assert.equal(i.yafcCover, false);
+                    assert.deepEqual(t.events.slice(before).filter(e => e[0] === 'Ford'), []);
+                    i.yafcVisibleChanged(false);
+                    now += 600;
+                    i.yafcPoll();
+                    stock(i);
+                    cases++;
+                }
+            }
+        }
+    }
+    console.log(cases, 'synthetic timing, stream and failure combinations passed');
+}
+
 // ---- leaving Zoomed View dwells the cover 300 ms longer ----
 {
     const { instance } = rig(popup);

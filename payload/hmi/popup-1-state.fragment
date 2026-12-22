@@ -224,12 +224,12 @@
         var hero = yafcViews.rear360;
         // Only composed layouts can receive ready replies.
         var compose = (e.compose === true || e.cfg === "rear360" || e.cfg === "front360") ? "1" : "0";
-        // Another popup instance may share the mailbox; the native ignores a
-        // sequence number below the newest it has seen, so catch up first.
+        // Sequence catch-up belongs to session entry. Once running, a later
+        // record may belong to a new popup, even during a stream change.
         var cur = yafcRead(yafcViewUrl);
         if (cur.indexOf(yafcSession) === 0) {
             var m = /^([0-9]{1,9});/.exec(cur.substring(yafcSession.length));
-            if (m) yafcSeq = Math.max(yafcSeq, Number(m[1]));
+            if (m && Number(m[1]) > yafcSeq) { yafcFallback(); return false; }
         }
         if (yafcSeq >= 999999998) return false; // reserve a release sequence
         var text = yafcSession + (++yafcSeq) + ";" + compose + ";" +
@@ -242,6 +242,7 @@
 
     property string yafcPendingView: ""
     property bool yafcCover: false
+    property bool yafcCoverRequested: false
     property bool yafcZoomSwitch: false
     property int yafcZoomExtraMs: 300
     property int yafcCoverMs: 700
@@ -263,9 +264,27 @@
         return true;
     }
 
+    // A tap or a zoom callback may run before the poll timer after a stall.
+    // Only act on a layout we still own.
+    function yafcCanControl() {
+        if (!yafcActive || yafcHidden || !yafcSession || !yafcMatches(yafcViewKey)) return false;
+        if (yafcRead(yafcSessionUrl) !== yafcSession ||
+                (yafcOutstanding && yafcRead(yafcViewUrl) !== yafcOutstanding) ||
+                yafcExpired()) {
+            yafcFallback();
+            return false;
+        }
+        return true;
+    }
+
+    function yafcExpired() {
+        var elapsed = Date.now() - yafcStarted;
+        return elapsed < 0 || elapsed >= 500;
+    }
+
     // Make Ford's zoom level match the layout: zoomed only for Trailer.
     function yafcSyncZoom() {
-        if (!yafcShown || !yafcMatches(yafcViewKey)) return;
+        if (!yafcShown || !yafcCanControl()) return;
         if (yafcZoomTimer.running) return;
         var maxed = AL2HMIBridge.rvcSource.rvcZoomLevel === AL2HMIBridge.RVCSource.ZoomLevelMax;
         if (yafcZoom === maxed) return;
@@ -317,7 +336,12 @@
         yafcStop();
     }
 
-    function yafcBegin(v) {
+    function yafcBegin(v, selected) {
+        // A cover belongs to one requested stream/zoom transition. Never
+        // carry it into a later report or a crop-only layout change.
+        yafcCoverRequested = selected === true &&
+                (!yafcMatches(v) || yafcZoom !== (yafcViews[v].zoom === true));
+        yafcZoomSwitch = selected === true && yafcZoom && yafcViews[v].zoom !== true;
         yafcZoomTimer.stop();
         yafcCoverTimer.stop();
         yafcCover = false;
@@ -359,20 +383,28 @@
             yafcWaitingFord = false;
             yafcStarted = now;
         }
+        if (yafcOutstanding && yafcRead(yafcViewUrl) !== yafcOutstanding) {
+            yafcFallback();
+            return;
+        }
         if (!yafcMatches(key)) {
-            // A different stream invalidates even a matching old reply.
+            // A different stream invalidates the old reply and any queued
+            // default timer. Never try to undo a later Ford view change.
+            yafcDefaultPending = false;
+            yafcDefaultTimer.stop();
             yafcRelease();
             if (yafcReleaseText) { yafcFallback(); return; }
             yafcFollowFord();
             return;
         }
-        if (now < yafcStarted || now - yafcStarted >= 500 || ++yafcMisses >= 5) {
+        if (yafcExpired() || ++yafcMisses >= 5) {
             yafcFallback();
             return;
         }
         if (yafcOutstanding) {
-            if (yafcRead(yafcReadyUrl) !== yafcOutstanding ||
-                    yafcRead(yafcViewUrl) !== yafcOutstanding) return;
+            var ready = yafcRead(yafcReadyUrl);
+            if (yafcExpired()) { yafcFallback(); return; }
+            if (ready !== yafcOutstanding) return;
             yafcOutstanding = "";
             // Only a reply renews the UI deadline. A recovered write alone
             // cannot keep the old controls active after a lost heartbeat.
@@ -382,11 +414,13 @@
                 yafcPendingView = "";
                 yafcViewTimeout.stop();
                 yafcApplyLayout(key);
-                if (yafcUserPicked && yafcCoverMs > 0) {
+                if (!yafcActive) return;
+                if (yafcCoverRequested && yafcCoverMs > 0) {
                     yafcCover = true;
                     yafcCoverDwell();
                 }
-                if (!yafcUserPicked) yafcDefaultTimer.restart();
+                yafcCoverRequested = false;
+                if (yafcDefaultPending) yafcDefaultTimer.restart();
             }
         }
         yafcPublishView(key);
@@ -398,21 +432,23 @@
 
     function yafcSelectView(v) {
         var e = yafcViews[v];
-        if (!yafcActive || yafcHidden || !yafcSession || yafcCover || v === yafcViewKey ||
+        if (!yafcActive || yafcHidden || !yafcSession || yafcCover ||
                 e === undefined || showFrontCamera !== (v.indexOf("front") === 0)) return;
-        if (!yafcLoadConfig() || yafcRead(yafcSessionUrl) !== yafcSession) { yafcStop(); return; }
-        yafcUserPicked = true;
+        if (!yafcLoadConfig()) { yafcStop(); return; }
+        if (!yafcCanControl()) return;
+        yafcDefaultPending = false;
         yafcDefaultTimer.stop();
-        yafcZoomSwitch = yafcZoom && e.zoom !== true;
+        yafcPanelOpen = false;
+        if (v === yafcViewKey) return;
         if (!yafcMatches(v)) {
             yafcRelease();
             if (yafcReleaseText) { yafcFallback(); return; }
         }
-        yafcBegin(v);
-        if (!yafcMatches(v)) _hmirvcController.selectRVCView(e.ford);
+        yafcBegin(v, true);
+        if (yafcWaitingFord && yafcSession) _hmirvcController.selectRVCView(e.ford);
     }
 
-    property bool yafcUserPicked: false
+    property bool yafcDefaultPending: false
     property bool yafcShown: false
     // Never take control until a visible popup explicitly opens.
     property bool yafcHidden: true
@@ -424,10 +460,9 @@
     }
     function yafcApplyDefault() {
         var key = yafcDefaultKey(showFrontCamera);
-        if (yafcUserPicked || yafcViews[key] === undefined) return;
-        // Re-apply when Ford still shows another stream, even if the local key
-        // already matches: without a session the local layout cannot compose.
-        if (yafcShown && key === yafcViewKey && yafcMatches(key)) return;
+        if (!yafcDefaultPending || !yafcActive) return;
+        yafcDefaultPending = false;
+        if (key === yafcViewKey) return;
         yafcSelectView(key);
     }
 
@@ -445,7 +480,8 @@
         yafcCover = false;
         yafcZoomSwitch = false;
         yafcPanelOpen = false;
-        yafcUserPicked = false;
+        yafcDefaultPending = false;
+        yafcCoverRequested = false;
         yafcZoom = false;
         yafcSession = "";
     }
@@ -470,7 +506,7 @@
                 if (seq) yafcSeq = Math.max(yafcSeq, Number(seq[1]));
             }
             yafcSession = session;
-            yafcUserPicked = false;
+            yafcDefaultPending = true;
         }
         if (yafcSession && !yafcShown && !yafcPendingView) yafcFollowFord();
     }
